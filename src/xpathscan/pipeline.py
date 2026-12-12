@@ -2,8 +2,14 @@
 
 ``build`` turns a batch of raw lines into the state every later call works
 against; ``search`` answers one question; ``summarize`` and ``text`` expose the
-run summary.  A refused question never reaches the query stage, so it cannot
-move a counter or warm the store."""
+run summary.  The cache capacity handed to ``build`` is a hard tier (including
+``0``).  A refused question is rejected at the door: it never reaches the query
+stage, so it cannot move a counter, spend a query budget unit or warm the
+store, and a rejected question leaves no trace that could bias the next one.
+
+The ``budget`` passed to ``build`` accounts for intake and index work only; the
+state keeps a separate budget for question work so the two ledgers never mix.
+"""
 
 from __future__ import annotations
 
@@ -22,16 +28,17 @@ def build(lines, capacity=DEFAULT_CAPACITY, budget=None):
     budget = Budget() if budget is None else budget
     records, reasons = ingest_mod.parse(lines, budget)
     index_obj = index_mod.build(records, budget)
+    rejected = sum(reasons.values())
     return {
-        "capacity": int(capacity),
+        "capacity": max(0, int(capacity)),
         "records": records,
         "index": index_obj,
-        "cache": Cache(DEFAULT_CAPACITY),
+        "cache": Cache(capacity),
         "budget": Budget(),
         "stats": {
             "seen": len(lines),
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": rejected,
             "reject_reasons": reasons,
             "requests": 0,
             "hits": 0,
@@ -41,7 +48,11 @@ def build(lines, capacity=DEFAULT_CAPACITY, budget=None):
 
 def search(state, spec):
     """Answer one question; ``{"ok": bool, "reason": str, "hits": [...]}``."""
-    hits = query_mod.run(state["index"], state["cache"], spec, state["budget"])
+    ok, reason = query_mod.check(spec)
+    if not ok:
+        return {"ok": False, "reason": reason, "hits": []}
+    hits = query_mod.run(state["index"], state["cache"], spec,
+                         state["budget"])
     state["stats"]["requests"] += 1
     state["stats"]["hits"] += len(hits)
     return {"ok": True, "reason": "", "hits": hits}
